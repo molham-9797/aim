@@ -1,0 +1,146 @@
+<!DOCTYPE html>
+<html lang="ar" dir="rtl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>توجيه الهوائي</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0;background:#07151d;color:#fff;font:16px/1.6 Tahoma,Arial,sans-serif}
+video{position:fixed;inset:0;width:100%;height:100%;object-fit:cover}
+#cross,#dot{position:fixed;left:50%;top:50%;border-radius:50%;transform:translate(-50%,-50%);pointer-events:none}
+#cross{width:72px;height:72px;border:3px solid #fff;box-shadow:0 0 0 2px #000}
+#dot{width:30px;height:30px;background:#ffb300;border:3px solid #000;display:none}
+.p{position:fixed;left:0;right:0;background:rgba(3,14,20,.82);padding:10px 14px}
+#top{top:0;padding-top:calc(10px + env(safe-area-inset-top))}
+#bot{bottom:0;padding-bottom:calc(10px + env(safe-area-inset-bottom));max-height:45%;overflow:auto}
+#say{font-size:28px;font-weight:700;text-align:center;direction:rtl}
+.ok #cross{border-color:#3ddc84;border-width:7px}.ok #say{color:#3ddc84}
+button,input{font:inherit;border-radius:10px;border:1px solid #567;padding:10px;background:#12303f;color:#fff}
+button{background:#13789f;font-weight:700}
+input{width:100%;direction:ltr}
+.r{display:flex;gap:8px;margin-top:8px}.r>*{flex:1}
+small{color:#b8cbd6}
+</style>
+</head>
+<body>
+<video id="v" playsinline muted autoplay></video>
+<div id="cross"></div><div id="dot"></div>
+<div class="p" id="top"><div id="say">اضغط «ابدأ»</div><small id="info"></small></div>
+<div class="p" id="bot">
+  <button id="go" style="width:100%">ابدأ</button>
+  <div class="r">
+    <label>ارتفاعك (م)<input id="h1" type="number" step="0.5"></label>
+    <label>ارتفاع الهدف (م)<input id="h2" type="number" step="0.5"></label>
+  </div>
+  <div class="r"><input id="mark" placeholder="إحداثيات معلم ظاهر: 35.13, 36.75"></div>
+  <div class="r"><button id="cal">عاير على المعلم</button><button id="reset">إلغاء المعايرة</button></div>
+  <small>وجّه الدائرة على المعلم ثم اضغط «عاير». أعد المعايرة إذا غيّرت مكانك أو اقتربت من حديد.</small>
+</div>
+<script>
+var q = new URLSearchParams(location.hash.slice(1));
+var $ = function (i) { return document.getElementById(i); };
+var R = 6371008.8, D2R = Math.PI / 180;
+var DECL = 5; /* الانحراف المغناطيسي التقريبي في سوريا، تلغيه المعايرة */
+var TOL_H = 3, TOL_V = 1.5;
+var target = q.has('tlat') ? { lat: +q.get('tlat'), lng: +q.get('tlng') } : null;
+var here = q.has('lat') ? { lat: +q.get('lat'), lng: +q.get('lng') } : null;
+var gps = null, cal = null, head = null, pitch = 0, iosOff = null, ground = null, gkey = '', wasOk = false;
+$('h1').value = q.get('h') || 10;
+$('h2').value = q.get('th') || 20;
+
+function dist(a, b) {
+  var x = Math.sin((b.lat - a.lat) * D2R / 2), y = Math.sin((b.lng - a.lng) * D2R / 2);
+  return 2 * R * Math.asin(Math.sqrt(x * x + Math.cos(a.lat * D2R) * Math.cos(b.lat * D2R) * y * y));
+}
+function brg(a, b) {
+  var p1 = a.lat * D2R, p2 = b.lat * D2R, dl = (b.lng - a.lng) * D2R;
+  return (Math.atan2(Math.sin(dl) * Math.cos(p2), Math.cos(p1) * Math.sin(p2) - Math.sin(p1) * Math.cos(p2) * Math.cos(dl)) / D2R + 360) % 360;
+}
+function wrap(d) { return ((d + 540) % 360) - 180; }
+/* موقع GPS إذا كان دقيقاً وقريباً من نقطة البرج، وإلا إحداثيات البرج */
+function me() {
+  if (gps && gps.acc < 30 && (!here || dist(gps, here) < 300)) return gps;
+  return here || gps;
+}
+function getGround(a) {
+  var key = [a.lat, a.lng].map(function (v) { return v.toFixed(3); }).join();
+  if (key === gkey) return;
+  gkey = key;
+  fetch('https://api.open-meteo.com/v1/elevation?latitude=' + a.lat + ',' + target.lat + '&longitude=' + a.lng + ',' + target.lng)
+    .then(function (r) { return r.json(); })
+    .then(function (j) { ground = j.elevation; })
+    .catch(function () { gkey = ''; });
+}
+function onOrient(e) {
+  if (e.alpha === null) return;
+  var alpha = e.alpha;
+  if (e.webkitCompassHeading !== undefined) {
+    /* آيفون: البوصلة موثوقة والجوال شبه مستوٍ فقط */
+    if (Math.abs(e.beta) < 45 && Math.abs(e.gamma) < 45) iosOff = wrap(360 - e.webkitCompassHeading - e.alpha);
+    if (iosOff === null) { $('say').textContent = 'امسك الجوال مستوياً لحظة ثم ارفعه'; return; }
+    alpha += iosOff;
+  } else if (!e.absolute) return;
+  var a = alpha * D2R, b = e.beta * D2R, g = e.gamma * D2R;
+  /* اتجاه الكاميرا الخلفية: شرق، شمال، أعلى */
+  var x = -(Math.cos(a) * Math.sin(g) + Math.sin(a) * Math.sin(b) * Math.cos(g));
+  var y = -(Math.sin(a) * Math.sin(g) - Math.cos(a) * Math.sin(b) * Math.cos(g));
+  var z = -(Math.cos(b) * Math.cos(g));
+  var h = (Math.atan2(x, y) / D2R + 360) % 360, p = Math.asin(Math.max(-1, Math.min(1, z))) / D2R;
+  head = head === null ? h : (head + 0.15 * wrap(h - head) + 360) % 360;
+  pitch += 0.15 * (p - pitch);
+}
+function draw() {
+  var m = me();
+  if (!target) { $('say').textContent = 'افتح الصفحة من زر «توجيه بالجوال» في النظام'; return; }
+  if (!m || head === null) return;
+  getGround(m);
+  var D = dist(m, target);
+  if (D < 30) { $('say').textContent = 'أنت قريب جداً من الهدف'; return; }
+  var rise = (ground ? ground[1] - ground[0] : 0) + (+$('h2').value) - (+$('h1').value);
+  var tilt = Math.atan(rise / D) / D2R - D / (2 * (4 / 3) * R) / D2R;
+  var real = head + (cal === null ? DECL : cal);
+  var dh = wrap(brg(m, target) - real), dv = tilt - pitch;
+  var ok = Math.abs(dh) <= TOL_H && Math.abs(dv) <= TOL_V, msg = [];
+  if (Math.abs(dh) > TOL_H) msg.push((dh > 0 ? 'يمين ' : 'يسار ') + Math.abs(dh).toFixed(0) + '°');
+  if (Math.abs(dv) > TOL_V) msg.push((dv > 0 ? 'ارفع ' : 'اخفض ') + Math.abs(dv).toFixed(1) + '°');
+  $('say').textContent = ok ? 'ممتاز، ثبّت ثم اضبط على الإشارة' : msg.join(' ، ');
+  document.body.className = ok ? 'ok' : '';
+  if (ok && !wasOk && navigator.vibrate) navigator.vibrate(300);
+  wasOk = ok;
+  var px = innerWidth / 45, dot = $('dot'), lim = function (v, n) { return Math.max(-n, Math.min(n, v)); };
+  dot.style.display = 'block';
+  dot.style.marginLeft = lim(dh * px, innerWidth / 2 - 20) + 'px';
+  dot.style.marginTop = lim(-dv * px, innerHeight / 3) + 'px';
+  $('info').textContent = (q.get('tn') || 'الهدف') + ' | ' + (D / 1000).toFixed(2) + ' كم | اتجاه ' + brg(m, target).toFixed(1) + '° | ميل ' + tilt.toFixed(1) + '° | ' +
+    (cal === null ? 'غير معاير' : 'معاير') + (ground ? '' : ' | بدون ارتفاع الأرض') + (gps ? ' | GPS ±' + Math.round(gps.acc) + ' م' : '');
+}
+$('go').onclick = function () {
+  var D = window.DeviceOrientationEvent;
+  var perm = D && D.requestPermission ? D.requestPermission() : Promise.resolve('granted');
+  perm.then(function (s) {
+    if (s !== 'granted') throw new Error();
+    addEventListener('ondeviceorientationabsolute' in window ? 'deviceorientationabsolute' : 'deviceorientation', onOrient);
+    $('go').hidden = true;
+    $('say').textContent = 'بانتظار الحساسات والموقع…';
+    setTimeout(function () { if (head === null) $('say').textContent = 'لا توجد قراءة من البوصلة'; }, 6000);
+    setInterval(draw, 100);
+  }).catch(function () { $('say').textContent = 'اسمح بالوصول إلى حساسات الحركة'; });
+  navigator.geolocation.watchPosition(function (p) {
+    gps = { lat: p.coords.latitude, lng: p.coords.longitude, acc: p.coords.accuracy };
+  }, function () { $('info').textContent = 'تعذّر تحديد الموقع'; }, { enableHighAccuracy: true });
+  if (navigator.mediaDevices) navigator.mediaDevices.getUserMedia({ video: { facingMode: 'environment' } })
+    .then(function (s) { $('v').srcObject = s; })
+    .catch(function () { $('info').textContent = 'تعذّر فتح الكاميرا'; });
+};
+$('cal').onclick = function () {
+  var n = $('mark').value.match(/-?\d+(\.\d+)?/g), m = me();
+  if (!n || n.length < 2 || !m || head === null) return alert('اضغط «ابدأ» وأدخل إحداثيات المعلم أولاً');
+  var mark = { lat: +n[0], lng: +n[1] };
+  if (dist(m, mark) < 200) return alert('اختر معلماً أبعد من 200 متر');
+  cal = wrap(brg(m, mark) - head);
+};
+$('reset').onclick = function () { cal = null; };
+</script>
+</body>
+</html>
